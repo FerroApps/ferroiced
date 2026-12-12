@@ -74,6 +74,14 @@ impl<T: Layer> Stack<T> {
         (&mut self.layers[self.current], transformation)
     }
 
+    /// Returns the index of the current [`Layer`] in [`as_slice`].
+    ///
+    /// [`as_slice`]: Self::as_slice
+    #[inline]
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
     /// Returns the current [`Transformation`] of the [`Stack`].
     #[inline]
     pub fn transformation(&self) -> Transformation {

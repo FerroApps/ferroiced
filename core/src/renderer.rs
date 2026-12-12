@@ -58,6 +58,43 @@ pub trait Renderer {
         );
     }
 
+    /// Starts recording a scrolled layer: a new layer clipped to `bounds`
+    /// whose content is drawn moved by `-offset`.
+    ///
+    /// By default this is [`start_layer`] followed by a translation, which
+    /// is exactly what a scrollable did before this existed. A renderer can
+    /// override it to keep the content in its own coordinates and move the
+    /// already drawn pixels when only the offset changes.
+    ///
+    /// [`start_layer`]: Self::start_layer
+    fn start_scroll_layer(&mut self, bounds: Rectangle, offset: Vector) {
+        self.start_layer(bounds);
+        self.start_transformation(Transformation::translate(
+            -offset.x, -offset.y,
+        ));
+    }
+
+    /// Ends recording a scrolled layer started with
+    /// [`start_scroll_layer`](Self::start_scroll_layer).
+    fn end_scroll_layer(&mut self) {
+        self.end_transformation();
+        self.end_layer();
+    }
+
+    /// Draws the primitives recorded in the given closure in a scrolled
+    /// layer: clipped to `bounds` and moved by `-offset` (see
+    /// [`start_scroll_layer`](Self::start_scroll_layer)).
+    fn with_scroll_layer(
+        &mut self,
+        bounds: Rectangle,
+        offset: Vector,
+        f: impl FnOnce(&mut Self),
+    ) {
+        self.start_scroll_layer(bounds, offset);
+        f(self);
+        self.end_scroll_layer();
+    }
+
     /// Fills a [`Quad`] with the provided [`Background`].
     fn fill_quad(&mut self, quad: Quad, background: impl Into<Background>);
 

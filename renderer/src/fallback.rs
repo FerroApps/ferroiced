@@ -4,7 +4,7 @@ use crate::core::renderer;
 use crate::core::svg;
 use crate::core::{
     self, Background, Color, Font, Image, Pixels, Point, Rectangle, Size, Svg,
-    Transformation,
+    Transformation, Vector,
 };
 use crate::graphics::compositor;
 use crate::graphics::mesh;
@@ -57,6 +57,14 @@ where
 
     fn end_layer(&mut self) {
         delegate!(self, renderer, renderer.end_layer());
+    }
+
+    fn start_scroll_layer(&mut self, bounds: Rectangle, offset: Vector) {
+        delegate!(self, renderer, renderer.start_scroll_layer(bounds, offset));
+    }
+
+    fn end_scroll_layer(&mut self) {
+        delegate!(self, renderer, renderer.end_scroll_layer());
     }
 
     fn start_transformation(&mut self, transformation: Transformation) {

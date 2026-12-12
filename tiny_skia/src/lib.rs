@@ -5,6 +5,7 @@ pub mod window;
 mod engine;
 mod layer;
 mod primitive;
+mod scroll;
 mod settings;
 mod text;
 
@@ -31,6 +32,7 @@ pub use geometry::Geometry;
 use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation,
+    Vector,
 };
 use crate::engine::Engine;
 use crate::graphics::Viewport;
@@ -46,6 +48,8 @@ pub struct Renderer {
     default_font: Font,
     default_text_size: Pixels,
     layers: layer::Stack,
+    /// The scrolled layers being recorded, innermost last.
+    scrolls: Vec<usize>,
     engine: Engine, // TODO: Shared engine
 }
 
@@ -55,6 +59,7 @@ impl Renderer {
             default_font,
             default_text_size,
             layers: layer::Stack::new(),
+            scrolls: Vec::new(),
             engine: Engine::new(),
         }
     }
@@ -76,6 +81,8 @@ impl Renderer {
 
         self.layers.flush();
 
+        let offsets = scroll::offsets(self.layers.as_slice(), scale_factor);
+
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
 
@@ -87,12 +94,20 @@ impl Renderer {
                 clear(pixels, damage_bounds, background_color);
             }
 
-            for layer in self.layers.iter() {
-                let Some(layer_bounds) =
-                    damage_bounds.intersection(&(layer.bounds * scale_factor))
+            for (layer, offset) in self.layers.iter().zip(&offsets) {
+                let Some(layer_bounds) = damage_bounds
+                    .intersection(&offset.bounds(layer, scale_factor))
                 else {
                     continue;
                 };
+
+                // Physical pixels, then the scroll offset (whole pixels).
+                let transformation = offset.content(scale_factor);
+
+                // Pixels of scrolled content are moved to later frames: they
+                // must not depend on this frame's clip.
+                self.engine.clip_always =
+                    layer.scroll.is_some() || layer.scroll_parent.is_some();
 
                 engine::adjust_clip_mask(clip_mask, layer_bounds);
 
@@ -102,7 +117,7 @@ impl Renderer {
                         self.engine.draw_quad(
                             quad,
                             background,
-                            Transformation::scale(scale_factor),
+                            transformation,
                             pixels,
                             clip_mask,
                             layer_bounds,
@@ -116,7 +131,7 @@ impl Renderer {
 
                     for group in &layer.primitives {
                         let Some(group_bounds) = (group.clip_bounds()
-                            * scale_factor)
+                            * transformation)
                             .intersection(&layer_bounds)
                         else {
                             continue;
@@ -127,8 +142,7 @@ impl Renderer {
                         for primitive in group.as_slice() {
                             self.engine.draw_primitive(
                                 primitive,
-                                Transformation::scale(scale_factor)
-                                    * group.transformation(),
+                                transformation * group.transformation(),
                                 pixels,
                                 clip_mask,
                                 group_bounds,
@@ -147,7 +161,7 @@ impl Renderer {
                     for image in &layer.images {
                         self.engine.draw_image(
                             image,
-                            Transformation::scale(scale_factor),
+                            transformation,
                             pixels,
                             clip_mask,
                             layer_bounds,
@@ -164,8 +178,7 @@ impl Renderer {
                         for text in group.as_slice() {
                             self.engine.draw_text(
                                 text,
-                                Transformation::scale(scale_factor)
-                                    * group.transformation(),
+                                transformation * group.transformation(),
                                 pixels,
                                 clip_mask,
                                 layer_bounds,
@@ -178,6 +191,7 @@ impl Renderer {
             }
         }
 
+        self.engine.clip_always = false;
         self.engine.trim();
     }
 
@@ -223,13 +237,65 @@ impl Renderer {
     }
 }
 
+/// A clip that clips nothing (see [`Renderer::clip`]).
+const UNCLIPPED: Rectangle = Rectangle {
+    x: -1.0e9,
+    y: -1.0e9,
+    width: 2.0e9,
+    height: 2.0e9,
+};
+
+impl Renderer {
+    /// The clip bounds to record for text or an image drawn now in the
+    /// current layer: none when `clip_bounds` contains what the layer shows
+    /// (it clips everything to that anyway).
+    ///
+    /// Widgets clip to the viewport, which inside a scrollable is the
+    /// visible part of the content: it changes with every scroll step, and
+    /// would make every piece of text and every image in a scrolled layer
+    /// differ from the previous frame (repainting all of it).
+    fn clip(&mut self, clip_bounds: Rectangle) -> Rectangle {
+        let (layer, transformation) = self.layers.current_mut();
+        let shown = layer
+            .scroll
+            .map_or(layer.bounds, |scroll| layer.bounds + scroll);
+
+        if shown.is_within(&(clip_bounds * transformation).expand(0.01)) {
+            UNCLIPPED
+        } else {
+            clip_bounds
+        }
+    }
+}
+
 impl core::Renderer for Renderer {
     fn start_layer(&mut self, bounds: Rectangle) {
         self.layers.push_clip(bounds);
+
+        let scroll_parent = self.scrolls.last().copied();
+        let (layer, _) = self.layers.current_mut();
+        layer.scroll = None;
+        layer.scroll_parent = scroll_parent;
     }
 
     fn end_layer(&mut self) {
         self.layers.pop_clip();
+    }
+
+    fn start_scroll_layer(&mut self, bounds: Rectangle, offset: Vector) {
+        self.start_layer(bounds);
+
+        // The content is recorded without the offset: its coordinates do
+        // not change while it scrolls, only the layer's offset does.
+        let index = self.layers.current_index();
+        let (layer, transformation) = self.layers.current_mut();
+        layer.scroll = Some(offset * transformation.scale_factor());
+        self.scrolls.push(index);
+    }
+
+    fn end_scroll_layer(&mut self) {
+        let _ = self.scrolls.pop();
+        self.end_layer();
     }
 
     fn start_transformation(&mut self, transformation: Transformation) {
@@ -251,6 +317,7 @@ impl core::Renderer for Renderer {
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.layers.reset(new_bounds);
+        self.scrolls.clear();
     }
 
     fn allocate_image(
@@ -299,6 +366,7 @@ impl core::text::Renderer for Renderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        let clip_bounds = self.clip(clip_bounds);
         let (layer, transformation) = self.layers.current_mut();
 
         layer.draw_paragraph(
@@ -317,6 +385,7 @@ impl core::text::Renderer for Renderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        let clip_bounds = self.clip(clip_bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_editor(editor, position, color, clip_bounds, transformation);
     }
@@ -328,6 +397,7 @@ impl core::text::Renderer for Renderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        let clip_bounds = self.clip(clip_bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_text(text, position, color, clip_bounds, transformation);
     }
@@ -426,6 +496,7 @@ impl core::image::Renderer for Renderer {
         bounds: Rectangle,
         clip_bounds: Rectangle,
     ) {
+        let clip_bounds = self.clip(clip_bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
@@ -446,6 +517,7 @@ impl core::svg::Renderer for Renderer {
         bounds: Rectangle,
         clip_bounds: Rectangle,
     ) {
+        let clip_bounds = self.clip(clip_bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }

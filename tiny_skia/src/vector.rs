@@ -48,9 +48,11 @@ impl Pipeline {
                 (bounds.height * transform.sy) as u32,
             ),
         ) {
+            // Scrolled layers translate by whole pixels: add it apart, so
+            // the icon lands on the same pixel grid at every offset.
             pixels.draw_pixmap(
-                (bounds.x * transform.sx) as i32,
-                (bounds.y * transform.sy) as i32,
+                (bounds.x * transform.sx) as i32 + transform.tx as i32,
+                (bounds.y * transform.sy) as i32 + transform.ty as i32,
                 image,
                 &tiny_skia::PixmapPaint {
                     opacity,
