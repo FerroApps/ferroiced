@@ -1198,26 +1198,25 @@ where
 
         // Draw inner content
         if scrollbars.active() {
-            renderer.with_layer(visible_bounds, |renderer| {
-                renderer.with_translation(
-                    Vector::new(-translation.x, -translation.y),
-                    |renderer| {
-                        self.content.as_widget().draw(
-                            &tree.children[0],
-                            renderer,
-                            theme,
-                            defaults,
-                            content_layout,
-                            cursor,
-                            &Rectangle {
-                                y: visible_bounds.y + translation.y,
-                                x: visible_bounds.x + translation.x,
-                                ..visible_bounds
-                            },
-                        );
-                    },
-                );
-            });
+            renderer.with_scroll_layer(
+                visible_bounds,
+                translation,
+                |renderer| {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        defaults,
+                        content_layout,
+                        cursor,
+                        &Rectangle {
+                            y: visible_bounds.y + translation.y,
+                            x: visible_bounds.x + translation.x,
+                            ..visible_bounds
+                        },
+                    );
+                },
+            );
 
             let draw_scrollbar =
                 |renderer: &mut Renderer,
