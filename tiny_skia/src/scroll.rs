@@ -562,6 +562,8 @@ mod tests {
     #[cfg(feature = "image")]
     use crate::core::image::Renderer as _;
     use crate::core::renderer::{Quad, Renderer as _};
+    #[cfg(feature = "svg")]
+    use crate::core::svg::Renderer as _;
     use crate::core::text::{self, Renderer as _};
     use crate::core::{
         Background, Border, Color, Font, Pixels, Point, Shadow, gradient,
@@ -693,7 +695,7 @@ mod tests {
         let visible = list + offset;
 
         renderer.with_scroll_layer(list, offset, |renderer| {
-            for i in 0..ROWS {
+            for (i, paragraph) in text.iter().enumerate() {
                 let row = Rectangle::new(
                     Point::new(list.x, list.y + i as f32 * ROW),
                     Size::new(list.width, ROW),
@@ -729,7 +731,7 @@ mod tests {
                 );
 
                 renderer.fill_paragraph(
-                    &text[i],
+                    paragraph,
                     Point::new(row.x + 24.0, row.y + 4.5),
                     Color::WHITE,
                     visible,
@@ -749,6 +751,18 @@ mod tests {
                         visible,
                     );
                 }
+
+                #[cfg(feature = "svg")]
+                renderer.draw_svg(
+                    crate::core::svg::Svg::new(crate::core::svg::Handle::from_memory(
+                        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16" stroke="white" stroke-width="3"/><circle cx="12" cy="12" r="6" fill="none" stroke="orange" stroke-width="2"/></svg>"#.as_slice(),
+                    )),
+                    Rectangle::new(
+                        Point::new(row.x + 76.0, row.y + 3.5),
+                        Size::new(16.0, 16.0),
+                    ),
+                    visible,
+                );
 
                 if i % 4 == 2 {
                     // A code block: a horizontal scrollable in the row.
