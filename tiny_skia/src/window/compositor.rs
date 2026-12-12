@@ -2,9 +2,11 @@ use crate::core::{Color, Rectangle, Size, Transformation};
 use crate::graphics::compositor::{self, Information};
 use crate::graphics::damage;
 use crate::graphics::error::{self, Error};
+use crate::graphics::present_stats;
 use crate::graphics::{self, Shell, Viewport};
 use crate::{Layer, Renderer, Settings};
 
+use crate::core::time::Instant;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 
@@ -173,18 +175,23 @@ pub fn present(
         }
     };
 
-    let damage = last_layers
-        .and_then(|last_layers| {
-            (surface.background_color == background_color).then(|| {
-                damage::diff(
-                    last_layers,
-                    renderer.layers(),
-                    |layer| vec![layer.bounds],
-                    Layer::damage,
-                )
-            })
+    let damage = last_layers.and_then(|last_layers| {
+        (surface.background_color == background_color).then(|| {
+            damage::diff(
+                last_layers,
+                renderer.layers(),
+                |layer| vec![layer.bounds],
+                Layer::damage,
+            )
         })
+    });
+    let full = damage.is_none();
+    let damage = damage
         .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
+    let mut stats = present_stats::Frame {
+        full,
+        ..present_stats::Frame::default()
+    };
 
     // Regions sent to the window: only what was redrawn. A redraw with no
     // damage (an expose, say) still presents the whole buffer.
@@ -217,6 +224,8 @@ pub fn present(
         )
         .expect("Create pixel map");
 
+        let started = Instant::now();
+
         renderer.draw(
             &mut pixels,
             &mut surface.clip_mask,
@@ -224,7 +233,17 @@ pub fn present(
             &damage,
             background_color,
         );
+
+        stats.render = started.elapsed();
+        stats.redrawn_pixels = present_damage
+            .iter()
+            .map(|rect| {
+                u64::from(rect.width.get()) * u64::from(rect.height.get())
+            })
+            .sum();
     }
+
+    present_stats::record(stats);
 
     on_pre_present();
 
