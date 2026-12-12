@@ -1,9 +1,9 @@
 > **ferroiced** — fork of [iced](https://github.com/iced-rs/iced) maintained for
 > [Ferrocord](https://github.com/Dasemu/Ferrocord). It is iced **0.14.1**
-> (release commit `df71aa93b`) plus changes to `iced_tiny_skia` only: a fast
+> (release commit `df71aa93b`) plus changes, mostly to `iced_tiny_skia`: a fast
 > path for opaque raster images (used for in-app video), redraws that only
 > touch what can be seen (6-180x less CPU per frame in a chat-like UI, same
-> pixels), and two rendering fixes (clipped shadows, rounded raster images). Crate names are unchanged so it can be
+> pixels), scrolling that moves pixels instead of repainting them, and two rendering fixes (clipped shadows, rounded raster images). Crate names are unchanged so it can be
 > used via `[patch.crates-io]`. Not affiliated with or endorsed by the iced
 > project; all credit for iced goes to its authors (MIT, see `LICENSE`).
 >
@@ -90,6 +90,47 @@
 > One stock tiny-skia quirk is not reproduced: for an image or glyph hanging
 > off the top/left edge of the window, tiny-skia also paints one padded
 > row/column past its bottom/right edge.
+>
+> **Scrolling moves pixels instead of repainting them.** A `Scrollable`
+> draws its content with `Renderer::with_scroll_layer` (new in
+> `iced_core`; the default is `with_layer` plus a translation, so other
+> renderers are unchanged). `iced_tiny_skia` records that content without
+> the offset, so nothing in the layer changes while it scrolls; the offset
+> is rounded to whole physical pixels. Between two frames
+> (`tiny_skia/src/scroll.rs`) a scrolled layer that only moved has its
+> pixels moved in the buffer (`copy_within`), and only the uncovered strip,
+> what really changed (lists are aligned before diffing, `damage::aligned`)
+> and layers drawn over it are repainted. It falls back to repainting the
+> layer when moving would not give the same pixels: what is under it is not
+> one opaque quad, it moved by its whole height/width or more, an enclosing
+> scrolled layer or its own position moved, something it contains is drawn
+> outside it, or it overlaps another moved layer; the whole window is
+> repainted when there is no previous frame (buffer age) and on size, scale
+> factor or background changes. Primitives cut by the window edge across
+> the move are repainted too (the cut changes their anti-aliasing). Inside
+> scrolled layers clipping is decided per touched pixel and a clip equal to
+> the visible area is dropped, so moved pixels never depend on the frame's
+> clip. Pixel tests (text, shadowed quads, images, SVGs, a nested
+> horizontal scrollable, an overlay layer; scales 1, 1.25, 1.5 and 2; up
+> and down) check that moving and repainting the damage gives exactly the
+> pixels of a full repaint. Content in scrollables now sits on whole
+> physical pixels (up to half a pixel from where stock iced puts it).
+>
+> `Scrollable::on_scroll_maybe` publishes a message only when the closure
+> returns one, so an app can ignore scroll steps that change nothing
+> (`on_scroll` is built on it). `iced_graphics::present_stats` counts
+> presented frames, render time, repainted pixels, blits and full repaints
+> (Ferrocord's `FERROCORD_FRAME_STATS`).
+>
+> Measured with Ferrocord's `FERROCORD_BENCH_SCROLL` (mock chat, continuous
+> smooth wheel scrolling, 60 fps; Linux, Xvfb 1920×1080, release; % of one
+> core for the whole app, Ferrocord's own message throttling included):
+>
+> | | 100% scale | 150% scale |
+> |---|---|---|
+> | Before | 100% CPU, 8.9 ms/frame | 100% CPU, 11.5 ms/frame |
+> | `on_scroll_maybe` in Ferrocord, 60 Hz pacing | 65% CPU, 8.7 ms/frame | 77% CPU, 11.3 ms/frame |
+> | ferroiced pixel-moving scroll | **22% CPU, 1.9 ms/frame** | **38% CPU, 4.4 ms/frame** |
 >
 > **Leaner defaults.** `wgpu` and `linux-theme-detection` are no longer default
 > features (both still work if enabled explicitly). Ferrocord renders with
