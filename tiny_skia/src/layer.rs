@@ -1,7 +1,7 @@
 use crate::Primitive;
 use crate::core::renderer::Quad;
 use crate::core::{
-    self, Background, Color, Point, Rectangle, Svg, Transformation,
+    self, Background, Color, Point, Rectangle, Svg, Transformation, Vector,
 };
 use crate::graphics::damage;
 use crate::graphics::layer;
@@ -19,6 +19,14 @@ pub struct Layer {
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
+    /// The scroll offset of a scrolled layer (logical pixels, after the
+    /// transformation it was recorded with). Its content is kept without
+    /// it, in the coordinates of the scrolled content, and moved when drawn.
+    pub scroll: Option<Vector>,
+    /// The innermost scrolled layer this one is drawn in, if any (an index
+    /// into the same frame's layers). Its `bounds` and content move with
+    /// that layer's offset (and its ancestors').
+    pub scroll_parent: Option<usize>,
 }
 
 impl Layer {
@@ -209,45 +217,39 @@ impl Layer {
         ));
     }
 
+    /// The damage between two versions of a layer, in the coordinates of
+    /// its content (not clipped to its bounds).
+    ///
+    /// Each list is lined up with [`damage::aligned`], so content that
+    /// enters or leaves a scrolled list damages only itself.
     pub fn damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
         if previous.bounds != current.bounds {
             return vec![previous.bounds, current.bounds];
         }
 
-        let mut damage = damage::list(
+        let mut damage = damage::aligned(
             &previous.quads,
             &current.quads,
-            |(quad, _)| {
-                // Include the shadow, or moving a shadowed quad leaves its
-                // old shadow behind.
-                let bounds = if quad.shadow.color.a > 0.0 {
-                    quad.bounds.union(&crate::engine::shadow_bounds(quad))
-                } else {
-                    quad.bounds
-                };
-
-                bounds
-                    .expand(1.0)
-                    .intersection(&current.bounds)
-                    .into_iter()
-                    .collect()
-            },
+            |quad| vec![quad_bounds(quad)],
             |(quad_a, background_a), (quad_b, background_b)| {
                 quad_a == quad_b && background_a == background_b
             },
+            |a, b| vec![quad_bounds(a), quad_bounds(b)],
         );
 
-        let text = damage::diff(
+        let text = damage::aligned(
             &previous.text,
             &current.text,
-            |item| {
-                item.as_slice()
-                    .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
-                    .collect()
-            },
+            text_bounds,
+            same_text,
             |text_a, text_b| {
+                if text_a.transformation() != text_b.transformation() {
+                    return text_bounds(text_a)
+                        .into_iter()
+                        .chain(text_bounds(text_b))
+                        .collect();
+                }
+
                 damage::list(
                     text_a.as_slice(),
                     text_b.as_slice(),
@@ -262,42 +264,25 @@ impl Layer {
             },
         );
 
-        let primitives = damage::list(
+        let primitives = damage::aligned(
             &previous.primitives,
             &current.primitives,
-            |item| match item {
-                Item::Live(primitive) => vec![primitive.visible_bounds()],
-                Item::Group(primitives, group_bounds, transformation) => {
-                    primitives
-                        .as_slice()
-                        .iter()
-                        .map(Primitive::visible_bounds)
-                        .map(|bounds| bounds * *transformation)
-                        .filter_map(|bounds| bounds.intersection(group_bounds))
-                        .collect()
-                }
-                Item::Cached(_primitives, bounds, _transformation) => {
-                    vec![*bounds]
-                }
-            },
-            |primitive_a, primitive_b| match (primitive_a, primitive_b) {
-                (
-                    Item::Cached(cache_a, bounds_a, transformation_a),
-                    Item::Cached(cache_b, bounds_b, transformation_b),
-                ) => {
-                    Arc::ptr_eq(cache_a, cache_b)
-                        && bounds_a == bounds_b
-                        && transformation_a == transformation_b
-                }
-                _ => false,
+            primitive_bounds,
+            same_primitive,
+            |a, b| {
+                primitive_bounds(a)
+                    .into_iter()
+                    .chain(primitive_bounds(b))
+                    .collect()
             },
         );
 
-        let images = damage::list(
+        let images = damage::aligned(
             &previous.images,
             &current.images,
-            |image| vec![image.bounds().expand(1.0)],
+            |image| vec![image_bounds(image)],
             Image::eq,
+            |a, b| vec![image_bounds(a), image_bounds(b)],
         );
 
         damage.extend(text);
@@ -305,6 +290,127 @@ impl Layer {
         damage.extend(images);
         damage
     }
+
+    /// What the layer draws: the union of its primitives' bounds, in the
+    /// coordinates of its content (not clipped to `bounds`, which a
+    /// scrolled layer keeps in its parent's). `None` when it draws nothing.
+    pub fn extent(&self) -> Option<Rectangle> {
+        self.parts(|_| {})
+    }
+
+    /// Calls `quad` with every quad, in drawing order (quads first), and
+    /// returns the [`extent`](Self::extent).
+    pub(crate) fn parts(
+        &self,
+        mut quad: impl FnMut(&(Quad, Background)),
+    ) -> Option<Rectangle> {
+        let mut extent: Option<Rectangle> = None;
+        let mut add = |bounds: Rectangle| {
+            extent = Some(extent.map_or(bounds, |e| e.union(&bounds)));
+        };
+
+        for item in &self.quads {
+            quad(item);
+            add(quad_bounds(item));
+        }
+
+        self.primitives
+            .iter()
+            .flat_map(primitive_bounds)
+            .for_each(&mut add);
+        self.images.iter().map(image_bounds).for_each(&mut add);
+        self.text.iter().flat_map(text_bounds).for_each(&mut add);
+
+        extent
+    }
+
+    /// The area each primitive of the layer damages, in the coordinates of
+    /// its content.
+    pub(crate) fn item_bounds(&self) -> impl Iterator<Item = Rectangle> {
+        self.quads
+            .iter()
+            .map(quad_bounds)
+            .chain(self.primitives.iter().flat_map(primitive_bounds))
+            .chain(self.images.iter().map(image_bounds))
+            .chain(self.text.iter().flat_map(text_bounds))
+    }
+
+    /// The area everything the layer draws except its quads paints.
+    pub(crate) fn other_bounds(&self) -> impl Iterator<Item = Rectangle> {
+        self.primitives
+            .iter()
+            .flat_map(primitive_bounds)
+            .chain(self.images.iter().map(Image::bounds))
+            .chain(self.text.iter().flat_map(text_bounds))
+    }
+}
+
+/// The area a quad paints, shadow included (moving a shadowed quad must
+/// not leave its old shadow behind), with a pixel of margin.
+pub(crate) fn quad_bounds((quad, _): &(Quad, Background)) -> Rectangle {
+    quad_paint_bounds(quad).expand(1.0)
+}
+
+/// The area a quad paints, shadow included.
+pub(crate) fn quad_paint_bounds(quad: &Quad) -> Rectangle {
+    if quad.shadow.color.a > 0.0 {
+        quad.bounds.union(&crate::engine::shadow_bounds(quad))
+    } else {
+        quad.bounds
+    }
+}
+
+fn text_bounds(item: &Item<Text>) -> Vec<Rectangle> {
+    item.as_slice()
+        .iter()
+        .filter_map(Text::visible_bounds)
+        .map(|bounds| bounds * item.transformation())
+        .collect()
+}
+
+fn same_text(a: &Item<Text>, b: &Item<Text>) -> bool {
+    match (a, b) {
+        (Item::Live(a), Item::Live(b)) => a == b,
+        (Item::Group(a, clip_a, t_a), Item::Group(b, clip_b, t_b)) => {
+            clip_a == clip_b && t_a == t_b && a == b
+        }
+        (Item::Cached(a, clip_a, t_a), Item::Cached(b, clip_b, t_b)) => {
+            clip_a == clip_b && t_a == t_b && (Arc::ptr_eq(a, b) || a == b)
+        }
+        _ => false,
+    }
+}
+
+fn primitive_bounds(item: &Item<Primitive>) -> Vec<Rectangle> {
+    match item {
+        Item::Live(primitive) => vec![primitive.visible_bounds()],
+        Item::Group(primitives, group_bounds, transformation) => primitives
+            .as_slice()
+            .iter()
+            .map(Primitive::visible_bounds)
+            .map(|bounds| bounds * *transformation)
+            .filter_map(|bounds| bounds.intersection(group_bounds))
+            .collect(),
+        Item::Cached(_primitives, bounds, _transformation) => vec![*bounds],
+    }
+}
+
+fn same_primitive(a: &Item<Primitive>, b: &Item<Primitive>) -> bool {
+    match (a, b) {
+        (
+            Item::Cached(cache_a, bounds_a, transformation_a),
+            Item::Cached(cache_b, bounds_b, transformation_b),
+        ) => {
+            Arc::ptr_eq(cache_a, cache_b)
+                && bounds_a == bounds_b
+                && transformation_a == transformation_b
+        }
+        _ => false,
+    }
+}
+
+fn image_bounds(image: &Image) -> Rectangle {
+    image.bounds().expand(1.0)
 }
 
 impl Default for Layer {
@@ -315,6 +421,8 @@ impl Default for Layer {
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
+            scroll: None,
+            scroll_parent: None,
         }
     }
 }
@@ -339,6 +447,8 @@ impl graphics::Layer for Layer {
 
     fn reset(&mut self) {
         self.bounds = Rectangle::INFINITE;
+        self.scroll = None;
+        self.scroll_parent = None;
 
         self.quads.clear();
         self.primitives.clear();

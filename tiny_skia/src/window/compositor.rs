@@ -4,9 +4,9 @@ use crate::graphics::damage;
 use crate::graphics::error::{self, Error};
 use crate::graphics::present_stats;
 use crate::graphics::{self, Shell, Viewport};
-use crate::{Layer, Renderer, Settings};
+use crate::{Layer, Renderer, Settings, scroll};
 
-use crate::core::time::Instant;
+use crate::core::time::{Duration, Instant};
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 
@@ -23,6 +23,7 @@ pub struct Surface {
     clip_mask: tiny_skia::Mask,
     layer_stack: VecDeque<Vec<Layer>>,
     background_color: Color,
+    scale_factor: f32,
     max_age: u8,
 }
 
@@ -74,6 +75,7 @@ impl crate::graphics::Compositor for Compositor {
             clip_mask: tiny_skia::Mask::new(1, 1).expect("Create clip mask"),
             layer_stack: VecDeque::new(),
             background_color: Color::BLACK,
+            scale_factor: 1.0,
             max_age: 0,
         };
 
@@ -175,72 +177,69 @@ pub fn present(
         }
     };
 
-    let damage = last_layers.and_then(|last_layers| {
-        (surface.background_color == background_color).then(|| {
-            damage::diff(
-                last_layers,
-                renderer.layers(),
-                |layer| vec![layer.bounds],
-                Layer::damage,
-            )
-        })
+    let scale_factor = viewport.scale_factor();
+
+    // Everything is repainted without a previous frame, or when the
+    // background or the scale factor changed (a new size gives a new
+    // buffer, of age 0).
+    let last_layers = last_layers.filter(|_| {
+        surface.background_color == background_color
+            && surface.scale_factor == scale_factor
     });
-    let full = damage.is_none();
-    let damage = damage
-        .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
+
+    let redrawn = redraw(
+        renderer,
+        &mut buffer,
+        &mut surface.clip_mask,
+        viewport,
+        background_color,
+        last_layers.map(Vec::as_slice),
+    );
+
     let mut stats = present_stats::Frame {
-        full,
+        full: redrawn.full,
+        blits: redrawn.blits.len() as u64,
+        render: redrawn.render,
         ..present_stats::Frame::default()
     };
 
-    // Regions sent to the window: only what was redrawn. A redraw with no
-    // damage (an expose, say) still presents the whole buffer.
+    // Regions sent to the window: only what was moved or redrawn. A redraw
+    // with no damage (an expose, say) still presents the whole buffer.
     let mut present_damage = Vec::new();
 
-    if damage.is_empty() {
+    if redrawn.is_empty() {
         if let Some(last_layers) = last_layers {
             surface.layer_stack.push_front(last_layers.clone());
         }
     } else {
         surface.layer_stack.push_front(renderer.layers().to_vec());
         surface.background_color = background_color;
-
-        let damage = damage::group(
-            damage,
-            Rectangle::with_size(viewport.logical_size()),
-        );
+        surface.scale_factor = scale_factor;
 
         present_damage = physical_damage(
-            &damage,
-            viewport.scale_factor(),
+            &redrawn.damage,
+            scale_factor,
             physical_size.width,
             physical_size.height,
         );
 
-        let mut pixels = tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut buffer),
-            physical_size.width,
-            physical_size.height,
-        )
-        .expect("Create pixel map");
-
-        let started = Instant::now();
-
-        renderer.draw(
-            &mut pixels,
-            &mut surface.clip_mask,
-            viewport,
-            &damage,
-            background_color,
-        );
-
-        stats.render = started.elapsed();
         stats.redrawn_pixels = present_damage
             .iter()
             .map(|rect| {
                 u64::from(rect.width.get()) * u64::from(rect.height.get())
             })
             .sum();
+
+        present_damage.extend(redrawn.blits.iter().filter_map(|blit| {
+            let [x0, y0, x1, y1] = blit.rect;
+
+            Some(softbuffer::Rect {
+                x: x0 as u32,
+                y: y0 as u32,
+                width: NonZeroU32::new((x1 - x0) as u32)?,
+                height: NonZeroU32::new((y1 - y0) as u32)?,
+            })
+        }));
     }
 
     present_stats::record(stats);
@@ -253,6 +252,90 @@ pub fn present(
         buffer.present_with_damage(&present_damage)
     }
     .map_err(|_| compositor::SurfaceError::Lost)
+}
+
+/// What [`redraw`] did to a buffer.
+#[derive(Debug, Default)]
+pub(crate) struct Redrawn {
+    /// Scrolled layers whose pixels were moved.
+    pub blits: Vec<scroll::Blit>,
+    /// Logical regions repainted (after the moves).
+    pub damage: Vec<Rectangle>,
+    /// Whether everything was repainted.
+    pub full: bool,
+    /// Time spent moving and repainting.
+    pub render: Duration,
+}
+
+impl Redrawn {
+    /// Whether the buffer was left as it was.
+    pub fn is_empty(&self) -> bool {
+        self.blits.is_empty() && self.damage.is_empty()
+    }
+}
+
+/// Draws the renderer's layers into `buffer` (physical pixels, the size of
+/// `viewport`), which holds the frame whose layers were `last` (`None`:
+/// unknown, so everything is repainted).
+///
+/// Scrolled layers that only moved are moved in the buffer and only what
+/// changed is repainted (see `scroll::plan`).
+pub(crate) fn redraw(
+    renderer: &mut Renderer,
+    buffer: &mut [u32],
+    clip_mask: &mut tiny_skia::Mask,
+    viewport: &Viewport,
+    background_color: Color,
+    last: Option<&[Layer]>,
+) -> Redrawn {
+    let physical_size = viewport.physical_size();
+    let logical = Rectangle::with_size(viewport.logical_size());
+
+    let (scroll::Plan { blits, damage }, full) = match last {
+        Some(last) => (
+            scroll::plan(
+                last,
+                renderer.layers(),
+                viewport.scale_factor(),
+                physical_size,
+            ),
+            false,
+        ),
+        None => (
+            scroll::Plan {
+                blits: Vec::new(),
+                damage: vec![logical],
+            },
+            true,
+        ),
+    };
+
+    if blits.is_empty() && damage.is_empty() {
+        return Redrawn::default();
+    }
+
+    let started = Instant::now();
+    let damage = damage::group(damage, logical);
+
+    for blit in &blits {
+        scroll::apply(buffer, physical_size.width as usize, blit);
+    }
+
+    let mut pixels = tiny_skia::PixmapMut::from_bytes(
+        bytemuck::cast_slice_mut(buffer),
+        physical_size.width,
+        physical_size.height,
+    )
+    .expect("Create pixel map");
+
+    renderer.draw(&mut pixels, clip_mask, viewport, &damage, background_color);
+
+    Redrawn {
+        blits,
+        damage,
+        full,
+        render: started.elapsed(),
+    }
 }
 
 /// `FERROICED_FULL_PRESENT=1` always presents the whole window, for X11

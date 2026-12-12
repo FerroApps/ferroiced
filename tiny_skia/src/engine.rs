@@ -16,6 +16,13 @@ pub struct Engine {
     pub(crate) raster_pipeline: crate::raster::Pipeline,
     #[cfg(feature = "svg")]
     pub(crate) vector_pipeline: crate::vector::Pipeline,
+
+    /// Clip every primitive, even one inside the clip (set while drawing
+    /// a scrolled layer). Clipping changes the rounding of a blend, so the
+    /// pixels of a primitive must not depend on whether it crosses the
+    /// edge of the clip in this frame: a scrolled layer's pixels are moved
+    /// to the next frame, where the clip cuts it elsewhere.
+    pub(crate) clip_always: bool,
 }
 
 impl Engine {
@@ -26,6 +33,7 @@ impl Engine {
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
             vector_pipeline: crate::vector::Pipeline::new(),
+            clip_always: false,
         }
     }
 
@@ -55,11 +63,12 @@ impl Engine {
         }
 
         let shadow_clip_mask = physical_shadow_bounds
-            .filter(|bounds| !bounds.is_within(&clip_bounds))
+            .filter(|bounds| self.clip_always || exceeds(*bounds, clip_bounds))
             .map(|_| &*clip_mask);
 
-        let clip_mask =
-            (!physical_bounds.is_within(&clip_bounds)).then_some(&*clip_mask);
+        let clip_mask = (self.clip_always
+            || exceeds(physical_bounds, clip_bounds))
+        .then_some(&*clip_mask);
 
         let transform = into_transform(transformation);
 
@@ -419,8 +428,9 @@ impl Engine {
                     return;
                 }
 
-                let clip = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_bounds);
+                let clip = (self.clip_always
+                    || exceeds(physical_bounds, clip_bounds))
+                .then_some(clip_bounds);
 
                 self.text_pipeline.draw_paragraph(
                     paragraph,
@@ -452,8 +462,9 @@ impl Engine {
                     return;
                 }
 
-                let clip = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_bounds);
+                let clip = (self.clip_always
+                    || exceeds(physical_bounds, clip_bounds))
+                .then_some(clip_bounds);
 
                 self.text_pipeline.draw_editor(
                     editor,
@@ -482,8 +493,9 @@ impl Engine {
                     return;
                 }
 
-                let clip = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_bounds);
+                let clip = (self.clip_always
+                    || exceeds(physical_bounds, clip_bounds))
+                .then_some(clip_bounds);
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -523,8 +535,9 @@ impl Engine {
                     return;
                 }
 
-                let clip = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_bounds);
+                let clip = (self.clip_always
+                    || exceeds(physical_bounds, clip_bounds))
+                .then_some(clip_bounds);
 
                 self.text_pipeline.draw_raw(
                     &buffer,
@@ -563,8 +576,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = (self.clip_always
+                    || exceeds(physical_bounds, clip_bounds))
+                .then_some(clip_mask as &_);
 
                 pixels.fill_path(
                     path,
@@ -594,8 +608,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = (self.clip_always
+                    || exceeds(physical_bounds, clip_bounds))
+                .then_some(clip_mask as &_);
 
                 pixels.stroke_path(
                     path,
@@ -629,8 +644,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = (self.clip_always
+                    || exceeds(physical_bounds, _clip_bounds))
+                .then_some(_clip_mask as &_);
                 let clip_rect = clip_mask.map(|_| {
                     pixel_rect(_clip_bounds, _pixels.width(), _pixels.height())
                 });
@@ -665,8 +681,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = (self.clip_always
+                    || exceeds(physical_bounds, _clip_bounds))
+                .then_some(_clip_mask as &_);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(svg.rotation);
@@ -930,6 +947,22 @@ pub(crate) fn pixel_rect(
     let y1 = round(bounds.y + bounds.height, height).max(y0);
 
     [x0, y0, x1, y1]
+}
+
+/// Whether drawing over `bounds` (physical) can touch a pixel the clip mask
+/// of `clip` leaves out (see [`pixel_rect`]): then it must be clipped.
+///
+/// Comparing the rectangles alone is not enough: a quad inside a clip that
+/// ends a quarter pixel into a row anti-aliases into that row, which the
+/// mask excludes, and a partial redraw (with a different clip) would then
+/// not match a full one.
+pub(crate) fn exceeds(bounds: Rectangle, clip: Rectangle) -> bool {
+    let round = |value: f32| (value + 0.5).floor();
+
+    bounds.x.floor() < round(clip.x)
+        || bounds.y.floor() < round(clip.y)
+        || (bounds.x + bounds.width).ceil() > round(clip.x + clip.width)
+        || (bounds.y + bounds.height).ceil() > round(clip.y + clip.height)
 }
 
 thread_local! {
@@ -1350,7 +1383,10 @@ pub(crate) mod tests {
                 },
                 tiny_skia::FillRule::EvenOdd,
                 into_transform(transformation),
-                (!physical.is_within(&clip)).then_some(&mask),
+                // Through the mask whenever it leaves out a pixel the quad
+                // touches (`exceeds`); a mask that cuts nothing changes the
+                // rounding of the blend.
+                exceeds(physical, clip).then_some(&mask),
             );
         }
 
