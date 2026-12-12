@@ -79,7 +79,7 @@ pub struct Scrollable<
     direction: Direction,
     auto_scroll: bool,
     content: Element<'a, Message, Theme, Renderer>,
-    on_scroll: Option<Box<dyn Fn(Viewport) -> Message + 'a>>,
+    on_scroll: Option<Box<dyn Fn(Viewport) -> Option<Message> + 'a>>,
     class: Theme::Class<'a>,
     last_status: Option<Status>,
 }
@@ -161,7 +161,21 @@ where
     /// Sets a function to call when the [`Scrollable`] is scrolled.
     ///
     /// The function takes the [`Viewport`] of the [`Scrollable`]
-    pub fn on_scroll(mut self, f: impl Fn(Viewport) -> Message + 'a) -> Self {
+    pub fn on_scroll(self, f: impl Fn(Viewport) -> Message + 'a) -> Self {
+        self.on_scroll_maybe(move |viewport| Some(f(viewport)))
+    }
+
+    /// Sets a function to call when the [`Scrollable`] is scrolled, which
+    /// may decide not to publish a message.
+    ///
+    /// Returning `None` publishes nothing, so a scroll that the application
+    /// does not care about (say, far from the edges of a lazily loaded
+    /// list) does not run `update` and `view`. The viewport still counts as
+    /// notified: the same viewport is not offered again.
+    pub fn on_scroll_maybe(
+        mut self,
+        f: impl Fn(Viewport) -> Option<Message> + 'a,
+    ) -> Self {
         self.on_scroll = Some(Box::new(f));
         self
     }
@@ -1569,7 +1583,7 @@ where
 
 fn notify_scroll<Message>(
     state: &mut State,
-    on_scroll: &Option<Box<dyn Fn(Viewport) -> Message + '_>>,
+    on_scroll: &Option<Box<dyn Fn(Viewport) -> Option<Message> + '_>>,
     bounds: Rectangle,
     content_bounds: Rectangle,
     shell: &mut Shell<'_, Message>,
@@ -1585,7 +1599,7 @@ fn notify_scroll<Message>(
 
 fn notify_viewport<Message>(
     state: &mut State,
-    on_scroll: &Option<Box<dyn Fn(Viewport) -> Message + '_>>,
+    on_scroll: &Option<Box<dyn Fn(Viewport) -> Option<Message> + '_>>,
     bounds: Rectangle,
     content_bounds: Rectangle,
     shell: &mut Shell<'_, Message>,
@@ -1628,8 +1642,8 @@ fn notify_viewport<Message>(
 
     state.last_notified = Some(viewport);
 
-    if let Some(on_scroll) = on_scroll {
-        shell.publish(on_scroll(viewport));
+    if let Some(message) = on_scroll.as_ref().and_then(|f| f(viewport)) {
+        shell.publish(message);
     }
 
     true
