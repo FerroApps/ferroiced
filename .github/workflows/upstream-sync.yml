@@ -1,0 +1,58 @@
+name: Upstream sync
+
+# Keeps ferroiced up to date with upstream iced without touching our own commits: once a week
+# (and on demand) it MERGES the newest commit of iced-rs/iced's maintenance branch (`0.14`, the
+# line ferroiced is based on; `master` is the 0.15 development line and would break the
+# `[patch.crates-io]` users like Ferrocord pin) into a `fix/upstream-sync-<sha>` branch off
+# `main` and opens a pull request. Clean merges are ready to review; conflicts open a PR that
+# shows them. Never force-pushes, never pushes `main`. Script: .github/scripts/upstream-sync.sh.
+#
+# CI for that PR: pushes and pull requests made with GITHUB_TOKEN do not start other workflows.
+# With the secret UPSTREAM_SYNC_DEPLOY_KEY (private half of a deploy key of this repo with
+# write access) the branch is pushed over SSH instead, which does start the `push` workflows
+# (Test, Check, Lint, ...); their runs show up as the PR's checks. Without it the job warns.
+
+on:
+  schedule:
+    # Mondays 05:41 UTC.
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_branch:
+        description: "iced-rs/iced branch to merge (default: 0.14)"
+        required: false
+        default: "0.14"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository_owner == 'FerroApps'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BASE: main
+      UPSTREAM_REPO: iced-rs/iced
+      UPSTREAM_BRANCH: ${{ inputs.upstream_branch || '0.14' }}
+      HAS_DEPLOY_KEY: ${{ secrets.UPSTREAM_SYNC_DEPLOY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.UPSTREAM_SYNC_DEPLOY_KEY }}
+      - name: Warn when CI will not run on the sync branch
+        if: env.HAS_DEPLOY_KEY != 'true'
+        run: echo "::warning::secret UPSTREAM_SYNC_DEPLOY_KEY is not set; pushing with GITHUB_TOKEN, so CI will not run on the sync PR (re-run it by pushing to the branch)"
+      - name: Merge upstream and open the pull request
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          .github/scripts/upstream-sync.sh

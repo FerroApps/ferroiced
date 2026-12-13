@@ -7,6 +7,14 @@
 > used via `[patch.crates-io]`. Not affiliated with or endorsed by the iced
 > project; all credit for iced goes to its authors (MIT, see `LICENSE`).
 >
+> **Staying up to date.** Every Monday the `Upstream sync` workflow
+> (`.github/workflows/upstream-sync.yml`) merges new commits of upstream's
+> `0.14` branch into a `fix/upstream-sync-<sha>` branch and opens a PR into
+> `main` (conflicts included, for a person to resolve); our commits are never
+> rebased or overwritten. Merge those PRs with a merge commit. Moving to iced
+> 0.15 (`master`) is a manual decision. Set the secret
+> `UPSTREAM_SYNC_DEPLOY_KEY` (write deploy key) so CI runs on the sync PRs.
+>
 > ### What the fork changes, and what it buys
 >
 > **Fast path for opaque images** (`30bd32b`, `tiny_skia/src/raster.rs`):
