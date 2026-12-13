@@ -126,21 +126,19 @@ impl Pipeline {
         {
             let dx = x as f32 * transform.sx + transform.tx;
             let dy = y as f32 * transform.sy + transform.ty;
-            if (dx - dx.round()).abs() < 1e-2 && (dy - dy.round()).abs() < 1e-2
+            if (dx - dx.round()).abs() < 1e-2
+                && (dy - dy.round()).abs() < 1e-2
+                && let Some(Some(entry)) = cache.entries.get(&handle.id())
+                && entry.opaque
+                && blit(
+                    entry,
+                    dx.round() as i64,
+                    dy.round() as i64,
+                    pixels,
+                    clip_rect,
+                )
             {
-                if let Some(Some(entry)) = cache.entries.get(&handle.id()) {
-                    if entry.opaque
-                        && blit(
-                            entry,
-                            dx.round() as i64,
-                            dy.round() as i64,
-                            pixels,
-                            clip_rect,
-                        )
-                    {
-                        return;
-                    }
-                }
+                return;
             }
         }
 
@@ -312,13 +310,17 @@ struct Entry {
 /// frames, most photos) skip premultiplication: a pure swizzle the compiler
 /// vectorises.
 fn convert(rgba: &[u8]) -> (Vec<u32>, bool) {
-    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let buffer = if opaque {
-        rgba.chunks_exact(4)
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| u32::from_le_bytes([p[2], p[1], p[0], 255]))
             .collect()
     } else {
-        rgba.chunks_exact(4)
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| {
                 bytemuck::cast(
                     tiny_skia::ColorU8::from_rgba(p[2], p[1], p[0], p[3])
