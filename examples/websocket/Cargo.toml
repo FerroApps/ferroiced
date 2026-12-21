@@ -9,10 +9,11 @@ publish = false
 iced.workspace = true
 iced.features = ["debug", "tokio", "sipper"]
 
-warp = "0.3"
+warp.version = "0.4"
+warp.features = ["server", "websocket"]
 
 [dependencies.async-tungstenite]
-version = "0.25"
+version = "0.35"
 features = ["tokio-rustls-webpki-roots"]
 
 [dependencies.tokio]
