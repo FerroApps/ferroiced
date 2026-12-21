@@ -1,7 +1,8 @@
 use crate::Primitive;
 use crate::core::renderer::Quad;
 use crate::core::{
-    Background, Color, Gradient, Rectangle, Size, Transformation, Vector,
+    Background, Color, Gradient, Rectangle, Shadow, Size, Transformation,
+    Vector,
 };
 use crate::graphics::{Image, Text};
 use crate::text;
@@ -92,81 +93,28 @@ impl Engine {
         if let Some(shadow_bounds) = physical_shadow_bounds
             && let Some(visible) = shadow_bounds.intersection(&clip_bounds)
         {
-            let radii = fill_border_radius
-                .into_iter()
-                .map(|radius| radius * transformation.scale_factor())
-                .collect::<Vec<_>>();
-            // Same pixel grid as the whole shadow, restricted to the
-            // visible part (the clip mask trims any partial pixel).
-            let (sx, sy) = (shadow_bounds.x as u32, shadow_bounds.y as u32);
-            let (sw, sh) =
-                (shadow_bounds.width as u32, shadow_bounds.height as u32);
-            let x = sx.max(visible.x.floor() as u32);
-            let y = sy.max(visible.y.floor() as u32);
-            let width = (sx + sw)
-                .min((visible.x + visible.width).ceil() as u32)
-                .saturating_sub(x);
-            let height = (sy + sh)
-                .min((visible.y + visible.height).ceil() as u32)
-                .saturating_sub(y);
-            let half_width = physical_bounds.width / 2.0;
-            let half_height = physical_bounds.height / 2.0;
+            let scale = transformation.scale_factor();
+            let radii = fill_border_radius.map(|radius| radius * scale);
+            let opaque = match background {
+                Background::Color(color) => color.a >= 1.0,
+                Background::Gradient(Gradient::Linear(linear)) => linear
+                    .stops
+                    .iter()
+                    .flatten()
+                    .all(|stop| stop.color.a >= 1.0),
+            };
 
-            let colors = (y..y + height)
-                .flat_map(|y| (x..x + width).map(move |x| (x as f32, y as f32)))
-                .filter_map(|(x, y)| {
-                    tiny_skia::Size::from_wh(half_width, half_height).map(
-                        |size| {
-                            let shadow_distance = rounded_box_sdf(
-                                Vector::new(
-                                    x - physical_bounds.position().x
-                                        - (shadow.offset.x
-                                            * transformation.scale_factor())
-                                        - half_width,
-                                    y - physical_bounds.position().y
-                                        - (shadow.offset.y
-                                            * transformation.scale_factor())
-                                        - half_height,
-                                ),
-                                size,
-                                &radii,
-                            )
-                            .max(0.0);
-                            let shadow_alpha = 1.0
-                                - smoothstep(
-                                    -shadow.blur_radius
-                                        * transformation.scale_factor(),
-                                    shadow.blur_radius
-                                        * transformation.scale_factor(),
-                                    shadow_distance,
-                                );
-
-                            let mut color = into_color(shadow.color);
-                            color.apply_opacity(shadow_alpha);
-
-                            color.to_color_u8().premultiply()
-                        },
-                    )
-                })
-                .collect();
-
-            if let Some(pixmap) = tiny_skia::IntSize::from_wh(width, height)
-                .and_then(|size| {
-                    tiny_skia::Pixmap::from_vec(
-                        bytemuck::cast_vec(colors),
-                        size,
-                    )
-                })
-            {
-                pixels.draw_pixmap(
-                    x as i32,
-                    y as i32,
-                    pixmap.as_ref(),
-                    &tiny_skia::PixmapPaint::default(),
-                    tiny_skia::Transform::default(),
-                    shadow_clip_mask,
-                );
-            }
+            draw_shadow(
+                pixels,
+                &shadow,
+                physical_bounds,
+                shadow_bounds,
+                visible,
+                radii,
+                scale,
+                opaque,
+                shadow_clip_mask.map(|_| clip_bounds),
+            );
         }
 
         // Only rasterize what can be seen. A square quad (or one whose
@@ -745,6 +693,173 @@ fn into_transform(transformation: Transformation) -> tiny_skia::Transform {
         sy: transformation.scale_factor(),
         tx: translation.x,
         ty: translation.y,
+    }
+}
+
+/// Draws the shadow of a quad at `quad` (physical pixels), inside `visible`
+/// and `clip`. The pixels are those of blending a sprite of the whole shadow
+/// with `draw_pixmap`, as stock iced does, but:
+///
+/// - with an `opaque` background, pixels the quad will fully cover are left
+///   alone;
+/// - the colour is only computed when the distance to the quad changes, which
+///   along a straight edge it does not;
+/// - it is blended directly, without building the sprite.
+#[allow(clippy::too_many_arguments)]
+fn draw_shadow(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    shadow: &Shadow,
+    quad: Rectangle,
+    bounds: Rectangle,
+    visible: Rectangle,
+    radii: [f32; 4],
+    scale: f32,
+    opaque: bool,
+    clip: Option<Rectangle>,
+) {
+    let (target_width, target_height) = (pixels.width(), pixels.height());
+
+    // Same pixel grid as the whole shadow, restricted to the visible part.
+    let (sx, sy) = (bounds.x as u32, bounds.y as u32);
+    let mut x0 = sx.max(visible.x.floor() as u32);
+    let mut y0 = sy.max(visible.y.floor() as u32);
+    let mut x1 = (sx + bounds.width as u32)
+        .min((visible.x + visible.width).ceil() as u32)
+        .min(target_width);
+    let mut y1 = (sy + bounds.height as u32)
+        .min((visible.y + visible.height).ceil() as u32)
+        .min(target_height);
+
+    if let Some(clip) = clip {
+        let [cx0, cy0, cx1, cy1] =
+            pixel_rect(clip, target_width, target_height)
+                .map(|edge| edge as u32);
+
+        (x0, y0) = (x0.max(cx0), y0.max(cy0));
+        (x1, y1) = (x1.min(cx1), y1.min(cy1));
+    }
+
+    let half_width = quad.width / 2.0;
+    let half_height = quad.height / 2.0;
+
+    let Some(size) = tiny_skia::Size::from_wh(half_width, half_height) else {
+        return;
+    };
+
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    // Pixels at least one pixel inside the quad (and clear of its rounded
+    // corners) are fully covered by its fill.
+    let corner = radii.into_iter().fold(0.0_f32, f32::max) + 1.0;
+    let covered = |y: u32| -> (u32, u32) {
+        let top = y as f32;
+        let bottom = top + 1.0;
+
+        if !opaque || top < quad.y + 1.0 || bottom > quad.y + quad.height - 1.0
+        {
+            return (0, 0);
+        }
+
+        let inset = if top < quad.y + corner
+            || bottom > quad.y + quad.height - corner
+        {
+            corner
+        } else {
+            1.0
+        };
+
+        (
+            (quad.x + inset).ceil().max(0.0) as u32,
+            (quad.x + quad.width - inset).floor().max(0.0) as u32,
+        )
+    };
+
+    let stride = target_width as usize;
+    let data = pixels.data_mut();
+
+    // The colour last computed: its distance, channels and inverse alpha.
+    let mut last: Option<(u32, [f32; 4], f32)> = None;
+
+    for y in y0..y1 {
+        let (start, end) = covered(y);
+        let spans = if start < end {
+            [(x0, x1.min(start)), (x0.max(end), x1)]
+        } else {
+            [(x0, x1), (0, 0)]
+        };
+
+        for (from, to) in spans {
+            if from >= to {
+                continue;
+            }
+
+            let row = y as usize * stride;
+            let pixels =
+                &mut data[(row + from as usize) * 4..(row + to as usize) * 4];
+
+            for (x, pixel) in (from..to).zip(pixels.as_chunks_mut::<4>().0) {
+                let distance = rounded_box_sdf(
+                    Vector::new(
+                        x as f32
+                            - quad.x
+                            - (shadow.offset.x * scale)
+                            - half_width,
+                        y as f32
+                            - quad.y
+                            - (shadow.offset.y * scale)
+                            - half_height,
+                    ),
+                    size,
+                    &radii,
+                )
+                .max(0.0);
+
+                let (source, inverse) = match last {
+                    Some((bits, source, inverse))
+                        if bits == distance.to_bits() =>
+                    {
+                        (source, inverse)
+                    }
+                    _ => {
+                        let alpha = 1.0
+                            - smoothstep(
+                                -shadow.blur_radius * scale,
+                                shadow.blur_radius * scale,
+                                distance,
+                            );
+                        let mut color = into_color(shadow.color);
+                        color.apply_opacity(alpha);
+
+                        let color = color.to_color_u8().premultiply();
+                        let source = [
+                            color.red(),
+                            color.green(),
+                            color.blue(),
+                            color.alpha(),
+                        ]
+                        .map(|c| f32::from(c) * (1.0 / 255.0));
+                        let inverse = 1.0 - source[3];
+
+                        last = Some((distance.to_bits(), source, inverse));
+                        (source, inverse)
+                    }
+                };
+
+                // Premultiplied: no alpha, nothing to add.
+                if inverse >= 1.0 {
+                    continue;
+                }
+
+                for (channel, s) in pixel.iter_mut().zip(source) {
+                    let value =
+                        f32::from(*channel) * (1.0 / 255.0) * inverse + s;
+
+                    *channel = text::round_to_u8(value.clamp(0.0, 1.0) * 255.0);
+                }
+            }
+        }
     }
 }
 
@@ -1442,6 +1557,190 @@ pub(crate) mod tests {
             let color =
                 Color::from_rgba(rng.next(), rng.next(), rng.next(), alpha);
             compare_quad(&quad, Background::Color(color), scale, clip);
+        }
+    }
+
+    /// The shadow as stock iced computes it: every pixel into a sprite,
+    /// then `draw_pixmap`.
+    fn reference_shadow(
+        pixels: &mut tiny_skia::Pixmap,
+        quad: &Quad,
+        scale: f32,
+        clip: Rectangle,
+    ) {
+        let transformation = Transformation::scale(scale);
+        let physical = quad.bounds * transformation;
+        let bounds = shadow_bounds(quad) * transformation;
+        let Some(visible) = bounds.intersection(&clip) else {
+            return;
+        };
+        let radii = <[f32; 4]>::from(quad.border.radius).map(|r| {
+            r.min(quad.bounds.width / 2.0).min(quad.bounds.height / 2.0) * scale
+        });
+        let shadow = quad.shadow;
+        let x = (bounds.x as u32).max(visible.x.floor() as u32);
+        let y = (bounds.y as u32).max(visible.y.floor() as u32);
+        let width = (bounds.x as u32 + bounds.width as u32)
+            .min((visible.x + visible.width).ceil() as u32)
+            .saturating_sub(x);
+        let height = (bounds.y as u32 + bounds.height as u32)
+            .min((visible.y + visible.height).ceil() as u32)
+            .saturating_sub(y);
+        let (hw, hh) = (physical.width / 2.0, physical.height / 2.0);
+        let size = tiny_skia::Size::from_wh(hw, hh).unwrap();
+        let colors: Vec<tiny_skia::PremultipliedColorU8> = (y..y + height)
+            .flat_map(|y| (x..x + width).map(move |x| (x as f32, y as f32)))
+            .map(|(x, y)| {
+                let distance = rounded_box_sdf(
+                    Vector::new(
+                        x - physical.x - shadow.offset.x * scale - hw,
+                        y - physical.y - shadow.offset.y * scale - hh,
+                    ),
+                    size,
+                    &radii,
+                )
+                .max(0.0);
+                let mut color = into_color(shadow.color);
+                color.apply_opacity(
+                    1.0 - smoothstep(
+                        -shadow.blur_radius * scale,
+                        shadow.blur_radius * scale,
+                        distance,
+                    ),
+                );
+                color.to_color_u8().premultiply()
+            })
+            .collect();
+        let Some(size) = tiny_skia::IntSize::from_wh(width, height) else {
+            return;
+        };
+        let sprite =
+            tiny_skia::Pixmap::from_vec(bytemuck::cast_vec(colors), size)
+                .unwrap();
+        let mask = reference_mask(pixels.width(), pixels.height(), clip);
+        pixels.draw_pixmap(
+            x as i32,
+            y as i32,
+            sprite.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::default(),
+            exceeds(bounds, clip).then_some(&mask),
+        );
+    }
+
+    #[test]
+    fn shadowed_quads_match_stock() {
+        let mut rng = Lcg(21);
+        let (width, height) = (96, 80);
+        for i in 0..1200 {
+            let scale = [1.0, 1.25, 1.5, 2.0][i % 4];
+            let bounds = Rectangle {
+                x: (rng.next() * 50.0 - 12.0).round() + [0.0, 0.25, 0.5][i % 3],
+                y: (rng.next() * 40.0 - 12.0).round() + [0.0, 0.75, 0.4][i % 3],
+                width: rng.next() * 45.0 + 0.5,
+                height: rng.next() * 40.0 + 0.5,
+            };
+            let clip = if i % 4 == 1 {
+                Rectangle::new(Point::ORIGIN, Size::new(96.0, 80.0))
+            } else {
+                Rectangle {
+                    x: rng.next() * 60.0,
+                    y: rng.next() * 50.0,
+                    width: rng.next() * 70.0 + 1.0,
+                    height: rng.next() * 60.0 + 1.0,
+                }
+            };
+            let radius = match i % 5 {
+                0 => crate::core::border::radius(0.0),
+                1 => crate::core::border::radius(rng.next() * 30.0),
+                _ => crate::core::border::radius(rng.next() * 14.0)
+                    .top_left(rng.next() * 20.0)
+                    .bottom_right(0.0),
+            };
+            let quad = Quad {
+                bounds,
+                border: Border {
+                    radius,
+                    width: if i % 6 == 0 { 2.0 } else { 0.0 },
+                    color: Color::from_rgb(0.9, 0.2, 0.1),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(
+                        rng.next(),
+                        rng.next(),
+                        rng.next(),
+                        0.05 + rng.next() * 0.95,
+                    ),
+                    offset: Vector::new(
+                        rng.next() * 16.0 - 8.0,
+                        rng.next() * 16.0 - 8.0,
+                    ),
+                    blur_radius: if i % 7 == 0 {
+                        0.0
+                    } else {
+                        rng.next() * 14.0
+                    },
+                },
+                ..Quad::default()
+            };
+            let alpha = if i % 5 == 3 { 0.6 } else { 1.0 };
+            let color =
+                Color::from_rgba(rng.next(), rng.next(), rng.next(), alpha);
+            let background = if i % 9 == 0 {
+                Background::Gradient(
+                    crate::core::gradient::Linear::new(1.0)
+                        .add_stop(0.0, color)
+                        .add_stop(1.0, Color::from_rgba(0.1, 0.4, 0.8, alpha))
+                        .into(),
+                )
+            } else {
+                Background::Color(color)
+            };
+
+            let transformation = Transformation::scale(scale);
+            let visible = (shadow_bounds(&quad) * transformation)
+                .union(&(quad.bounds * transformation));
+            let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+            adjust_clip_mask(&mut mask, clip);
+
+            let mut expected = noise(width, height, i as u64);
+            if clip.intersects(&visible) {
+                reference_shadow(&mut expected, &quad, scale, clip);
+                // A shadow too faint to show: the quad keeps the same
+                // visibility (its edge row is painted even when only the
+                // shadow reaches into the clip).
+                let flat = Quad {
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 1e-6),
+                        ..quad.shadow
+                    },
+                    ..quad
+                };
+                Engine::new().draw_quad(
+                    &flat,
+                    &background,
+                    transformation,
+                    &mut expected.as_mut(),
+                    &mut mask,
+                    clip,
+                );
+            }
+
+            let mut actual = noise(width, height, i as u64);
+            Engine::new().draw_quad(
+                &quad,
+                &background,
+                transformation,
+                &mut actual.as_mut(),
+                &mut mask,
+                clip,
+            );
+
+            assert_same_pixels(
+                &expected,
+                &actual,
+                &format!("case {i}: {quad:?} scale {scale} clip {clip:?}"),
+            );
         }
     }
 

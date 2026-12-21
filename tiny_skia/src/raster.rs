@@ -1,6 +1,7 @@
 use crate::core::image as raster;
 use crate::core::{Rectangle, Size, border};
 use crate::graphics;
+use crate::text::round_to_u8;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
@@ -140,6 +141,17 @@ impl Pipeline {
             {
                 return;
             }
+        }
+
+        // Fast path: an opaque image scaled without rotation or skew is
+        // sampled directly, with the arithmetic of `draw_pixmap`.
+        if opacity >= 1.0
+            && clip_mask.is_none() == clip_rect.is_none()
+            && let Some(Some(entry)) = cache.entries.get(&handle.id())
+            && entry.opaque
+            && scaled_blit(entry, x, y, transform, quality, pixels, clip_rect)
+        {
+            return;
         }
 
         let Ok(image) = cache.allocate(handle) else {
@@ -363,6 +375,187 @@ fn blit(
     true
 }
 
+/// Draws an opaque entry at (`x`, `y`) in image space, mapped onto `pixels`
+/// by `transform`, giving the pixels of `draw_pixmap` (its f32 pipeline)
+/// without running it. Returns false, drawing nothing, for the cases left to
+/// tiny-skia: rotations, skews, mirrors, images hanging off the top or left
+/// edge and targets it would draw in tiles.
+fn scaled_blit(
+    entry: &Entry,
+    x: i32,
+    y: i32,
+    transform: tiny_skia::Transform,
+    quality: tiny_skia::FilterQuality,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip: Option<[i32; 4]>,
+) -> bool {
+    const MAX_SIDE: u32 = 8191;
+
+    let (width, height) = (pixels.width(), pixels.height());
+
+    if transform.kx != 0.0
+        || transform.ky != 0.0
+        || transform.sx <= 0.0
+        || transform.sy <= 0.0
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+    {
+        return false;
+    }
+
+    let left = x as f32 * transform.sx + transform.tx;
+    let top = y as f32 * transform.sy + transform.ty;
+    let right = (x as f32 + entry.width as f32) * transform.sx + transform.tx;
+    let bottom = (y as f32 + entry.height as f32) * transform.sy + transform.ty;
+
+    if !(left >= 0.0 && top >= 0.0 && right > left && bottom > top) {
+        return false;
+    }
+
+    // Device pixels back to image pixels, as the pattern shader does.
+    let Some(inverse) =
+        tiny_skia::Transform::from_translate(x as f32, y as f32)
+            .post_concat(transform)
+            .invert()
+    else {
+        return false;
+    };
+
+    let [mut x0, mut y0, mut x1, mut y1] = crate::engine::pixel_rect(
+        Rectangle {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        },
+        width,
+        height,
+    );
+
+    if let Some([cx0, cy0, cx1, cy1]) = clip {
+        (x0, y0) = (x0.max(cx0), y0.max(cy0));
+        (x1, y1) = (x1.min(cx1), y1.min(cy1));
+    }
+
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+
+    let Ok(target) = bytemuck::try_cast_slice_mut::<u8, u32>(pixels.data_mut())
+    else {
+        return false;
+    };
+
+    // tiny-skia clamps sample positions just short of the far edge.
+    let index = |position: f32, side: u32| {
+        let limit = f32::from_bits((side as f32).to_bits() - 1);
+
+        position.max(0.0).min(limit) as usize
+    };
+    let column = |x: i32| (x as f32 + 0.5) * inverse.sx + inverse.tx;
+    let row = |y: i32| (y as f32 + 0.5) * inverse.sy + inverse.ty;
+    let source_stride = entry.width as usize;
+    let (first, last) = (x0 as usize, x1 as usize);
+
+    // Sampling a whole pixel translation is nearest even when filtering.
+    let nearest = quality == tiny_skia::FilterQuality::Nearest
+        || (inverse.sx == 1.0
+            && inverse.sy == 1.0
+            && inverse.tx.fract() == 0.0
+            && inverse.ty.fract() == 0.0);
+
+    if nearest {
+        let columns: Vec<usize> =
+            (x0..x1).map(|x| index(column(x), entry.width)).collect();
+        // The source row already written, and where.
+        let mut previous: Option<(usize, usize)> = None;
+
+        for y in y0..y1 {
+            let source_row = index(row(y), entry.height);
+            let start = y as usize * width as usize;
+
+            // Upscaling repeats rows: copy the one just written.
+            if let Some((written, at)) = previous
+                && written == source_row
+            {
+                target.copy_within(at + first..at + last, start + first);
+            } else {
+                let source = &entry.pixels[source_row * source_stride..]
+                    [..source_stride];
+
+                for (pixel, &i) in
+                    target[start + first..start + last].iter_mut().zip(&columns)
+                {
+                    *pixel = source[i];
+                }
+            }
+
+            previous = Some((source_row, start));
+        }
+
+        return true;
+    }
+
+    // Bilinear: two sample positions per axis and their weights.
+    let taps = |position: f32, side: u32| {
+        let shifted = position + 0.5;
+        let fraction = shifted - shifted.floor();
+        let near = position + -0.5;
+
+        (
+            [index(near, side), index(near + 1.0, side)],
+            [1.0 - fraction, fraction],
+        )
+    };
+    let columns: Vec<_> =
+        (x0..x1).map(|x| taps(column(x), entry.width)).collect();
+
+    for y in y0..y1 {
+        let (rows, row_weights) = taps(row(y), entry.height);
+        let upper = &entry.pixels[rows[0] * source_stride..][..source_stride];
+        let lower = &entry.pixels[rows[1] * source_stride..][..source_stride];
+        let start = y as usize * width as usize;
+
+        for (pixel, &([near, far], weights)) in
+            target[start + first..start + last].iter_mut().zip(&columns)
+        {
+            let mut color = [0.0_f32; 4];
+
+            for (sample, weight) in [
+                (upper[near], weights[0] * row_weights[0]),
+                (upper[far], weights[1] * row_weights[0]),
+                (lower[near], weights[0] * row_weights[1]),
+                (lower[far], weights[1] * row_weights[1]),
+            ] {
+                for (sum, channel) in color.iter_mut().zip(unit(sample)) {
+                    *sum += weight * channel;
+                }
+            }
+
+            // Source over: the weights may not add up to exactly one.
+            let inverse_alpha = 1.0 - color[3];
+            let mut bytes = pixel.to_le_bytes();
+
+            for (byte, source) in bytes.iter_mut().zip(color) {
+                let value =
+                    f32::from(*byte) * (1.0 / 255.0) * inverse_alpha + source;
+
+                *byte = round_to_u8(value.clamp(0.0, 1.0) * 255.0);
+            }
+
+            *pixel = u32::from_le_bytes(bytes);
+        }
+    }
+
+    true
+}
+
+/// The channels of a pixel as tiny-skia loads them.
+#[inline(always)]
+fn unit(pixel: u32) -> [f32; 4] {
+    pixel.to_le_bytes().map(|c| f32::from(c) * (1.0 / 255.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +616,108 @@ mod tests {
                 &expected,
                 &actual,
                 &format!("clip {clip:?}"),
+            );
+        }
+    }
+
+    /// Scaled opaque images give the pixels of `draw_pixmap`, for any
+    /// placement, clip and filter.
+    #[test]
+    fn scaled_images_match_draw_pixmap() {
+        let mut rng = crate::engine::tests::Lcg(31);
+        for i in 0..1500 {
+            let (width, height) = (
+                1 + (rng.next() * 30.0) as u32,
+                1 + (rng.next() * 24.0) as u32,
+            );
+            let handle = opaque(width, height, (i % 256) as u8);
+            let scale = [1.0, 1.25, 1.5, 2.0][i % 4];
+            // Sometimes on whole pixels, sometimes anywhere; some hang off
+            // the canvas.
+            let mut bounds = Rectangle {
+                x: rng.next() * 60.0 - 8.0,
+                y: rng.next() * 40.0 - 8.0,
+                width: rng.next() * 70.0 + 1.0,
+                height: rng.next() * 50.0 + 1.0,
+            };
+            if i % 3 == 0 {
+                bounds.x = bounds.x.round();
+                bounds.y = bounds.y.round();
+                bounds.width = width as f32 * (1 + i % 5) as f32 / 2.0;
+                bounds.height = height as f32 * (1 + i % 5) as f32 / 2.0;
+            }
+            let filter = if i % 2 == 0 {
+                raster::FilterMethod::Nearest
+            } else {
+                raster::FilterMethod::Linear
+            };
+            let transform = tiny_skia::Transform::from_row(
+                scale,
+                0.0,
+                0.0,
+                scale,
+                (i % 7) as f32 - 3.0,
+                (i % 5) as f32 - 2.0,
+            );
+            let clip = Rectangle {
+                x: rng.next() * 40.0,
+                y: rng.next() * 30.0,
+                width: rng.next() * 80.0 + 1.0,
+                height: rng.next() * 60.0 + 1.0,
+            };
+            let clipped = i % 4 != 3;
+            let mask = reference_mask(96, 72, clip);
+
+            let mut expected = crate::engine::tests::noise(96, 72, i as u64);
+            let mut actual = expected.clone();
+            let mut pipeline = Pipeline::new();
+
+            {
+                let mut cache = pipeline.cache.borrow_mut();
+                let image = cache.allocate(&handle).unwrap();
+                let width_scale = bounds.width / width as f32;
+                let height_scale = bounds.height / height as f32;
+
+                expected.draw_pixmap(
+                    (bounds.x / width_scale) as i32,
+                    (bounds.y / height_scale) as i32,
+                    image,
+                    &tiny_skia::PixmapPaint {
+                        quality: match filter {
+                            raster::FilterMethod::Linear => {
+                                tiny_skia::FilterQuality::Bilinear
+                            }
+                            raster::FilterMethod::Nearest => {
+                                tiny_skia::FilterQuality::Nearest
+                            }
+                        },
+                        ..Default::default()
+                    },
+                    transform.pre_scale(width_scale, height_scale),
+                    clipped.then_some(&mask),
+                );
+            }
+
+            pipeline.draw(
+                &handle,
+                filter,
+                bounds,
+                bounds,
+                border::Radius::default(),
+                1.0,
+                &mut actual.as_mut(),
+                transform,
+                clipped.then_some(&mask),
+                clipped.then(|| crate::engine::pixel_rect(clip, 96, 72)),
+            );
+
+            crate::engine::tests::assert_same_pixels(
+                &expected,
+                &actual,
+                &format!(
+                    "case {i}: {width}x{height} into {bounds:?} scale {scale} \
+                     clip {clipped} {clip:?} {filter:?}"
+                ),
             );
         }
     }

@@ -261,7 +261,7 @@ const UNIT: [f32; 256] = {
 /// FPU rounds (to nearest even); subtracting it again is exact. Unlike
 /// `f32::round_ties_even`, this needs no SSE4.1 instruction or libm call.
 #[inline(always)]
-fn round_to_u8(value: f32) -> u8 {
+pub(crate) fn round_to_u8(value: f32) -> u8 {
     const MAGIC: f32 = 8_388_608.0;
     ((value + MAGIC) - MAGIC) as u8
 }
